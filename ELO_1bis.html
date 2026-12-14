@@ -1554,8 +1554,10 @@ body.view-3d-active .app { gap: 60px; }
         <button id="rec-btn" class="rec" onclick="toggleRecording()">● Enreg.</button>
         <button class="save" onclick="saveRecording()" title="Sauvegarder">💾</button>
         <button class="load" onclick="document.getElementById('load-rec-input').click()" title="Charger">📂</button>
+        <button class="load" onclick="document.getElementById('load-pgn-input').click()" title="Importer une partie PGN">PGN</button>
       </div>
       <input type="file" id="load-rec-input" accept=".json" style="display:none">
+      <input type="file" id="load-pgn-input" accept=".pgn,.txt" style="display:none">
       <div class="rec-counter" id="rec-counter">0 position</div>
 
       <div id="playlist-panel" class="playlist-panel" style="display:none;">
@@ -3433,6 +3435,302 @@ document.getElementById('load-rec-input').addEventListener('change', function(e)
   e.target.value = '';
 });
 
+document.getElementById('load-pgn-input').addEventListener('change', function(e) {
+  const file = e.target.files[0];
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = function(ev) {
+    try {
+      loadPGNText(ev.target.result);
+      alert("Partie PGN chargée dans le magnétoscope.");
+    } catch (err) {
+      alert("Erreur d'import PGN : " + err.message);
+    }
+  };
+  reader.readAsText(file);
+  e.target.value = '';
+});
+
+function parsePGN(text) {
+  const headers = {};
+  const body = text.replace(/^\s*\[([A-Za-z0-9_]+)\s+"((?:\\.|[^"\\])*)"\]\s*$/gm, (_, name, value) => {
+    headers[name] = value.replace(/\\(["\\])/g, '$1');
+    return ' ';
+  });
+
+  let moveText = '';
+  let variationDepth = 0;
+  let inBraceComment = false;
+  let inLineComment = false;
+  for (let i = 0; i < body.length; i++) {
+    const char = body[i];
+    if (inLineComment) {
+      if (char === '\n') {
+        inLineComment = false;
+        if (variationDepth === 0) moveText += ' ';
+      }
+      continue;
+    }
+    if (inBraceComment) {
+      if (char === '}') inBraceComment = false;
+      continue;
+    }
+    if (char === '{') {
+      inBraceComment = true;
+    } else if (char === ';' || (char === '%' && (i === 0 || body[i - 1] === '\n'))) {
+      inLineComment = true;
+    } else if (char === '(') {
+      variationDepth++;
+    } else if (char === ')' && variationDepth > 0) {
+      variationDepth--;
+    } else if (variationDepth === 0) {
+      moveText += char;
+    }
+  }
+  if (inBraceComment || variationDepth > 0) {
+    throw new Error("Commentaire ou variante PGN non terminé.");
+  }
+
+  const resultTokens = new Set(['1-0', '0-1', '1/2-1/2', '*']);
+  const moves = [];
+  for (let token of moveText.replace(/\$\d+/g, '').split(/\s+/)) {
+    token = token.replace(/^\d+\.(?:\.\.)?/, '');
+    if (!token) continue;
+    if (resultTokens.has(token)) break;
+    token = token.replace(/[!?]+$/g, '');
+    if (!token || token === 'e.p.' || token === 'ep') continue;
+    moves.push(token);
+  }
+  return { headers, moves };
+}
+
+function parsePGNFEN(fen) {
+  const fields = fen.trim().split(/\s+/);
+  if (fields.length < 4) throw new Error("FEN invalide dans l'en-tête PGN.");
+  const rows = fields[0].split('/');
+  if (rows.length !== 8) throw new Error("FEN invalide : l'échiquier doit avoir 8 rangées.");
+
+  const validPieces = new Set(['K','Q','R','B','N','P','k','q','r','b','n','p']);
+  const position = rows.map(rowText => {
+    const row = [];
+    for (const char of rowText) {
+      if (/^[1-8]$/.test(char)) {
+        for (let i = 0; i < Number(char); i++) row.push(null);
+      } else if (validPieces.has(char)) {
+        row.push(char);
+      } else {
+        throw new Error("Pièce ou rangée FEN invalide.");
+      }
+    }
+    if (row.length !== 8) throw new Error("FEN invalide : chaque rangée doit contenir 8 cases.");
+    return row;
+  });
+  if (position.flat().filter(piece => piece === 'K').length !== 1 ||
+      position.flat().filter(piece => piece === 'k').length !== 1) {
+    throw new Error("FEN invalide : il faut un roi de chaque couleur.");
+  }
+  if (fields[1] !== 'w' && fields[1] !== 'b') throw new Error("Trait invalide dans la FEN.");
+  if (fields[2] !== '-' && !/^(?!.*(.).*\1)[KQkq]+$/.test(fields[2])) {
+    throw new Error("Droits de roque invalides dans la FEN.");
+  }
+  let enPassantTarget = null;
+  if (fields[3] !== '-') {
+    const match = fields[3].match(/^([a-h])([36])$/);
+    if (!match) throw new Error("Case de prise en passant invalide dans la FEN.");
+    enPassantTarget = { row: 8 - Number(match[2]), col: 'abcdefgh'.indexOf(match[1]) };
+  }
+  return {
+    board: position,
+    turnColor: fields[1] === 'w' ? 'white' : 'black',
+    castlingRights: {
+      K: fields[2].includes('K'), Q: fields[2].includes('Q'),
+      k: fields[2].includes('k'), q: fields[2].includes('q'),
+    },
+    enPassantTarget,
+  };
+}
+
+function isLegalEnPassant(fromRow, fromCol, toRow, toCol, piece) {
+  const savedFrom = board[fromRow][fromCol];
+  const savedTo = board[toRow][toCol];
+  const capturedRow = fromRow;
+  const capturedPiece = board[capturedRow][toCol];
+  board[fromRow][fromCol] = null;
+  board[capturedRow][toCol] = null;
+  board[toRow][toCol] = piece;
+
+  const isWhite = isWhitePiece(piece);
+  let kingRow = -1, kingCol = -1;
+  for (let r = 0; r < 8 && kingRow < 0; r++) {
+    for (let c = 0; c < 8; c++) {
+      if (board[r][c] === (isWhite ? 'K' : 'k')) {
+        kingRow = r;
+        kingCol = c;
+        break;
+      }
+    }
+  }
+  const legal = kingRow >= 0 && !isSquareAttacked(kingRow, kingCol, !isWhite);
+  board[fromRow][fromCol] = savedFrom;
+  board[toRow][toCol] = savedTo;
+  board[capturedRow][toCol] = capturedPiece;
+  return legal;
+}
+
+function resolvePGNMove(san, enPassantTarget) {
+  const normalized = san.replace(/[+#]+[!?]*$/g, '').replace(/[!?]+$/g, '').replace(/0/g, 'O');
+  if (normalized === 'O-O' || normalized === 'O-O-O') {
+    const row = turnColor === 'white' ? 7 : 0;
+    const fromCol = 4;
+    const toCol = normalized === 'O-O' ? 6 : 2;
+    const piece = board[row][fromCol];
+    if (!piece || piece !== (turnColor === 'white' ? 'K' : 'k') ||
+        !isLegalMove(row, fromCol, row, toCol, piece)) {
+      throw new Error("Roque illégal : " + san);
+    }
+    return { fromRow: row, fromCol, toRow: row, toCol, piece, isCapture: false };
+  }
+
+  const match = normalized.match(/^([KQRBN])?([a-h])?([1-8])?(x)?([a-h][1-8])(?:=?([QRBN]))?$/);
+  if (!match) throw new Error("Notation de coup invalide : " + san);
+  const [, pieceLetter, fromFile, fromRank, captureMark, destination, promotionLetter] = match;
+  const toCol = 'abcdefgh'.indexOf(destination[0]);
+  const toRow = 8 - Number(destination[1]);
+  const movingType = pieceLetter || 'P';
+  const expectedCapture = !!captureMark;
+  const candidates = [];
+
+  for (let fromRow = 0; fromRow < 8; fromRow++) {
+    for (let fromCol = 0; fromCol < 8; fromCol++) {
+      const piece = board[fromRow][fromCol];
+      if (!piece || piece.toUpperCase() !== movingType ||
+          isWhitePiece(piece) !== (turnColor === 'white')) continue;
+      if (fromFile && fromCol !== 'abcdefgh'.indexOf(fromFile)) continue;
+      if (fromRank && fromRow !== 8 - Number(fromRank)) continue;
+
+      const target = board[toRow][toCol];
+      const isEnPassant = movingType === 'P' && !target &&
+        enPassantTarget && enPassantTarget.row === toRow &&
+        enPassantTarget.col === toCol && fromRow === toRow + (turnColor === 'white' ? 1 : -1) &&
+        Math.abs(fromCol - toCol) === 1 &&
+        board[fromRow][toCol] === (turnColor === 'white' ? 'p' : 'P');
+      const isCapture = !!target || !!isEnPassant;
+      if (isCapture !== expectedCapture || (target && !isOpponent(piece, target))) continue;
+      if (promotionLetter && (movingType !== 'P' || toRow !== (turnColor === 'white' ? 0 : 7))) continue;
+      if (movingType === 'P' && toRow === (turnColor === 'white' ? 0 : 7) && !promotionLetter) continue;
+      const isCastling = movingType === 'K' && Math.abs(toCol - fromCol) === 2;
+      if (!isEnPassant && !isCastling &&
+          !getPossibleMoves(fromRow, fromCol).some(move => move[0] === toRow && move[1] === toCol)) continue;
+
+      const legal = isEnPassant
+        ? isLegalEnPassant(fromRow, fromCol, toRow, toCol, piece)
+        : isLegalMove(fromRow, fromCol, toRow, toCol, piece);
+      if (legal) candidates.push({ fromRow, fromCol, toRow, toCol, piece, isCapture, isEnPassant, promotionLetter });
+    }
+  }
+  if (candidates.length !== 1) {
+    throw new Error(candidates.length ? "Coup ambigu : " + san : "Coup illégal ou introuvable : " + san);
+  }
+  return candidates[0];
+}
+
+function loadPGNText(text) {
+  const previousBoard = board;
+  const previousTurnColor = turnColor;
+  const previousCastlingRights = { ...castlingRights };
+  try {
+    const parsed = parsePGN(text);
+    if (parsed.headers.SetUp === '1' && !parsed.headers.FEN) {
+      throw new Error("La FEN manque pour cette position de départ.");
+    }
+    const initial = parsed.headers.FEN
+      ? parsePGNFEN(parsed.headers.FEN)
+      : {
+          board: [
+            ['r','n','b','q','k','b','n','r'],
+            ['p','p','p','p','p','p','p','p'],
+            [null,null,null,null,null,null,null,null],
+            [null,null,null,null,null,null,null,null],
+            [null,null,null,null,null,null,null,null],
+            [null,null,null,null,null,null,null,null],
+            ['P','P','P','P','P','P','P','P'],
+            ['R','N','B','Q','K','B','N','R'],
+          ],
+          turnColor: 'white',
+          castlingRights: { K: true, Q: true, k: true, q: true },
+          enPassantTarget: null,
+        };
+    board = initial.board.map(row => row.slice());
+    turnColor = initial.turnColor;
+    castlingRights = { ...initial.castlingRights };
+    const initialFrame = board.map(row => row.slice());
+    const frames = [initialFrame];
+    const entries = [];
+    let enPassantTarget = initial.enPassantTarget;
+
+    parsed.moves.forEach(san => {
+      const beforeBoard = board.map(row => row.slice());
+      const moverColor = turnColor;
+      const move = resolvePGNMove(san, enPassantTarget);
+      const movedPiece = board[move.fromRow][move.fromCol];
+      board[move.fromRow][move.fromCol] = null;
+      if (move.isEnPassant) board[move.fromRow][move.toCol] = null;
+      let resultingPiece = movedPiece;
+      if (move.promotionLetter) {
+        resultingPiece = moverColor === 'white'
+          ? move.promotionLetter
+          : move.promotionLetter.toLowerCase();
+      }
+      board[move.toRow][move.toCol] = resultingPiece;
+
+      if (movedPiece.toUpperCase() === 'K' && Math.abs(move.toCol - move.fromCol) === 2) {
+        const rookFromCol = move.toCol > move.fromCol ? 7 : 0;
+        const rookToCol = move.toCol > move.fromCol ? 5 : 3;
+        board[move.toRow][rookToCol] = board[move.toRow][rookFromCol];
+        board[move.toRow][rookFromCol] = null;
+      }
+      updateCastlingRights();
+      enPassantTarget = movedPiece.toUpperCase() === 'P' &&
+        Math.abs(move.toRow - move.fromRow) === 2
+        ? { row: (move.toRow + move.fromRow) / 2, col: move.fromCol }
+        : null;
+      turnColor = moverColor === 'white' ? 'black' : 'white';
+      frames.push(board.map(row => row.slice()));
+      entries.push({
+        text: san,
+        piece: resultingPiece,
+        isCapture: move.isCapture,
+        isCheck: san.endsWith('+'),
+        isMate: san.endsWith('#'),
+        isWhite: moverColor === 'white',
+        beforeBoard,
+      });
+    });
+    if (parsed.moves.length === 0) throw new Error("Le fichier PGN ne contient aucun coup.");
+
+    board = initialFrame.map(row => row.slice());
+    turnColor = initial.turnColor;
+    castlingRights = { ...initial.castlingRights };
+    recordedFrames = frames;
+    analyzeFrames();
+    notationEntries = entries;
+    lastBoardSnapshot = snapshot();
+    currentFrameIndex = 0;
+    recording = false;
+    stopPlayback();
+    clearHighlights();
+    renderBoard();
+    renderNotation();
+    updateTurnIndicator();
+    updateRecorderUI();
+  } catch (err) {
+    board = previousBoard;
+    turnColor = previousTurnColor;
+    castlingRights = previousCastlingRights;
+    throw err;
+  }
+}
+
 // ======================================================================
 // DÉTECTION DE MOUVEMENT ENTRE DEUX FRAMES (pour l'animation)
 // ======================================================================
@@ -3467,6 +3765,20 @@ function detectMoveBetweenFrames(prev, curr) {
     const toIsWhite = to.piece === to.piece.toUpperCase();
     const sameColor = disappeared.filter(d => (d.piece === d.piece.toUpperCase()) === toIsWhite);
     const otherColor = disappeared.filter(d => (d.piece === d.piece.toUpperCase()) !== toIsWhite);
+    if (sameColor.length === 1 && otherColor.length === 1 &&
+        sameColor[0].piece.toUpperCase() === 'P' &&
+        otherColor[0].piece.toUpperCase() === 'P' &&
+        otherColor[0].row === sameColor[0].row &&
+        otherColor[0].col === to.col) {
+      return {
+        fromRow: sameColor[0].row, fromCol: sameColor[0].col,
+        toRow: to.row, toCol: to.col,
+        movingPiece: to.piece,
+        sourcePiece: sameColor[0].piece,
+        capturedPiece: otherColor[0].piece,
+        capturedRow: otherColor[0].row, capturedCol: otherColor[0].col,
+      };
+    }
     if (sameColor.length === 1 && otherColor.length === 1) {
       const moving = sameColor[0], captured = otherColor[0];
       if (captured.row === to.row && captured.col === to.col) {
